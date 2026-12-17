@@ -15,9 +15,7 @@ def policy_iso(env, wt, skipped_list, early_stop = True):
     attr = {q.id:q.generate_att_dict() for q in nodes}
     nx.set_node_attributes(node_graph, attr)
 
-    task_graph = nx.fast_gnp_random_graph(len(tasks), p = 0.3, seed = env.rng, directed=False); 
-    lb = sorted(task_graph);
-    task_graph = nx.relabel_nodes(task_graph, {lb[i]:tasks[i].id for i in range(len(lb))})
+    task_graph = env.workflow_graph(tasks, published_directed=False)
     attt = {t.id: t.generate_att_dict() for t in tasks};
     nx.set_node_attributes(task_graph, attt);
 
@@ -56,12 +54,17 @@ def policy_iso(env, wt, skipped_list, early_stop = True):
                 counter +=1;
         return best_choice;
     
-    ismags = isomorphism.ISMAGS(node_graph, task_graph)
+    # The substrate is undirected, so a directed workflow is matched through
+    # its undirected projection: a dependency in either direction needs a
+    # link, as check_connectivity requires. No change for undirected workflows.
+    match_graph = task_graph.to_undirected() if task_graph.is_directed() else task_graph
+
+    ismags = isomorphism.ISMAGS(node_graph, match_graph)
     iter_iso = ismags.subgraph_isomorphisms_iter();
     best = cp(find_best(iter_iso));
 
     if best == {}:
-        VF2 = isomorphism.GraphMatcher(node_graph, task_graph)
+        VF2 = isomorphism.GraphMatcher(node_graph, match_graph)
         iter_mono = VF2.subgraph_monomorphisms_iter();
         best = cp(find_best(iter_mono, isMono=True));
         # print("Selection through monomorphism")

@@ -6,6 +6,7 @@ from qsimpy.policies.networked.IsoMorphism import policy_iso
 from qsimpy.policies.networked.Random import policy_random
 import multiprocessing as mp
 from env_creator import qsimpy_env_creator
+from gymenv_qsimpy import INSTANCES, WORKFLOW_GRAPH
 from joblib import Parallel, delayed
 from time import time
 from qsimpy.utils.Params import *
@@ -26,7 +27,12 @@ RESET_STATE = True              # flip to False to reproduce the published state
 NUM_EPISODES = int(os.environ.get("EPISODES", 50))
 BEAM_WIDTH = os.environ.get("BEAM_WIDTH", "8")
 QUEUE_WEIGHT = os.environ.get("QUEUE_WEIGHT", "0")
-TAG = "reset" if RESET_STATE else "asis"
+if INSTANCES == "paired":
+    if not RESET_STATE:
+        raise SystemExit("INSTANCES=paired requires RESET_STATE = True")
+    TAG = f"paired-{WORKFLOW_GRAPH}"
+else:
+    TAG = "reset" if RESET_STATE else "asis"
 
 os.makedirs("evaluation/summary", exist_ok=True)
 os.makedirs("evaluation/task", exist_ok=True)
@@ -38,8 +44,11 @@ def run_exp(params):
     """Run NUM_EPISODES of one (scenario, algorithm) cell and append results.
 
     Writes two files per cell, both in append mode:
-      rngcheck_<algo>_<tag>_<cfg>.csv   episode -> node-graph hash, to confirm
-                                        that cells share substrate topologies
+      rngcheck_<algo>_<tag>_<cfg>.csv   episode, instance hash, then the hashes
+                                        of its parts (QPU types, substrate,
+                                        arrival times, workflow graphs), to
+                                        confirm that cells share instances;
+                                        check with check-pairing.py
       agg_<algo>_<tag>_<cfg>.jsonl      one summary record per episode, with the
                                         run configuration stamped into each
                                         record so provenance survives even if a
@@ -90,6 +99,9 @@ def run_exp(params):
         skipped_list = []
 
         for episode in range(NUM_EPISODES):
+            # Seeds the episode's instance under INSTANCES=paired.
+            eval_env.begin_episode(episode)
+
             # First setup nodes then reset
             eval_env.setup_quantum_resources(
                 qnodes=PARAMS["n_nodes"],
@@ -103,14 +115,6 @@ def run_exp(params):
             if RESET_STATE:
                 eval_env.unfulfilled_tasks = []
                 eval_env.results = []
-
-            # Fingerprint the substrate so we can verify after the fact that two
-            # cells saw the same sequence of topologies.
-            eh = hashlib.md5(
-                str(sorted(eval_env.node_graph.edges())).encode()
-            ).hexdigest()[:8]
-            with open(f"rngcheck_{cell}.csv", "a") as fh:
-                fh.write(f"{episode},{eh}\n")
 
             _, _ = eval_env.reset(seed=22)
 
@@ -142,6 +146,13 @@ def run_exp(params):
                     break
             end = time()
 
+            # Fingerprint the whole instance once the episode has run, so that
+            # every workflow graph handed to the policy is included.
+            fp = eval_env.instance_fingerprint()
+            with open(f"rngcheck_{cell}.csv", "a") as fh:
+                fh.write(f"{episode},{fp['instance']},{fp['qpu_types']},"
+                         f"{fp['substrate']},{fp['arrivals']},{fp['workflows']}\n")
+
             eval_env.close(end - start)
 
             # Log.py writes this path from PARAMS alone and knows nothing about
@@ -160,7 +171,10 @@ def run_exp(params):
             s["beam_width"] = int(BEAM_WIDTH)
             s["queue_weight"] = float(QUEUE_WEIGHT)
             s["reset_state"] = RESET_STATE
-            s["node_hash"] = eh
+            s["node_hash"] = fp["substrate"]
+            s["instance_hash"] = fp["instance"]
+            s["instances"] = INSTANCES
+            s["workflow_graph"] = WORKFLOW_GRAPH if INSTANCES == "paired" else "per-policy"
 
             with open(f"agg_{cell}.jsonl", "a") as af:
                 af.write(json.dumps(s) + "\n")
@@ -193,6 +207,9 @@ if __name__ == "__main__":
     print(f"Episodes per cell = {NUM_EPISODES}   "
           f"BEAM_WIDTH = {BEAM_WIDTH}   QUEUE_WEIGHT = {QUEUE_WEIGHT}   "
           f"RESET_STATE = {RESET_STATE}", flush=True)
+    print(f"INSTANCES = {INSTANCES}   WORKFLOW_GRAPH = "
+          f"{WORKFLOW_GRAPH if INSTANCES == 'paired' else 'per-policy'}   "
+          f"TAG = {TAG}", flush=True)
 
     sweep_start = time()
     # n_jobs=1: the policies share a single RNG through the environment, so

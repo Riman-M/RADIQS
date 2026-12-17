@@ -13,8 +13,32 @@ from qsimpy import Broker, QTask, TaskStatus, IBMQNode, Dataset, Log
 import simpy
 import networkx as nx
 import copy
+import hashlib
+import os
 
 NETWORK_POLICY = "networked";
+
+# Instance generation.
+#
+# published: the released behaviour. One generator is shared by the environment
+# and every policy, and each policy draws its own workflow graph, SoftIso
+# undirected and the other policies directed. Policies therefore see different
+# instances from the second episode on, and SoftIso sees sparser workflows.
+#
+# paired: the environment builds the whole instance of an episode from a
+# generator seeded by (INSTANCE_SEED, episode): QPU types, substrate, arrival
+# times and one workflow graph per task set, all with the direction given by
+# WORKFLOW_GRAPH. Every policy sees the same instance. Draws a policy makes
+# while allocating come from a separate generator and cannot disturb it.
+INSTANCE_SEED = 22
+WORKFLOW_EDGE_PROB = 0.3
+INSTANCES = os.environ.get("INSTANCES", "published")
+WORKFLOW_GRAPH = os.environ.get("WORKFLOW_GRAPH", "undirected")
+if INSTANCES not in ("published", "paired"):
+    raise ValueError(f"INSTANCES must be 'published' or 'paired', got {INSTANCES!r}")
+if WORKFLOW_GRAPH not in ("undirected", "directed"):
+    raise ValueError(f"WORKFLOW_GRAPH must be 'undirected' or 'directed', "
+                     f"got {WORKFLOW_GRAPH!r}")
 
 class QSimPyEnv(gym.Env):
     MAX_ROUNDS = 999  # maximum number of rounds in the QTask dataset
@@ -112,9 +136,21 @@ class QSimPyEnv(gym.Env):
             raise ValueError("Dataset is not specified")
         self.qtask_dataset = Dataset(dataset)
         self.rng = default_rng(seed=22)
+        # In published mode both are the shared generator, as released. In
+        # paired mode begin_episode() replaces them for each episode.
+        self.inst_rng = self.rng
+        self.alloc_rng = self.rng
+        self.episode_qpu_types = []
+        self.episode_arrivals = []
+        self.episode_workflows = []
+        self._paired_workflows = {}
         # QSimPy environment
         self.qsp_env = simpy.Environment()
         self.setup_quantum_resources()
+        if INSTANCES == "paired":
+            # Nothing may be drawn until begin_episode() has seeded the episode.
+            self.inst_rng = None
+            self.alloc_rng = None
 
         # Round
         self.round = 0
@@ -176,6 +212,75 @@ class QSimPyEnv(gym.Env):
         )
         return self.current_obs
 
+    def begin_episode(self, episode):
+        """Start an episode. In paired mode, seed the instance and allocation
+        generators from (INSTANCE_SEED, episode), so the instance depends on
+        the episode index alone and not on anything a policy drew before it.
+        Call before setup_quantum_resources() and reset(). No effect in
+        published mode."""
+        if INSTANCES == "paired":
+            self.inst_rng = default_rng([INSTANCE_SEED, episode])
+            self.alloc_rng = default_rng([INSTANCE_SEED, episode, 1])
+
+    def _instance_rng(self):
+        if self.inst_rng is None:
+            raise RuntimeError("INSTANCES=paired: call begin_episode(episode) before "
+                               "setup_quantum_resources() and reset() in every episode")
+        return self.inst_rng
+
+    def allocation_rng(self):
+        """Generator for draws a policy makes while allocating."""
+        if self.alloc_rng is None:
+            raise RuntimeError("INSTANCES=paired: call begin_episode(episode) first")
+        return self.alloc_rng
+
+    def _draw_workflow(self, tasks, directed):
+        g = nx.fast_gnp_random_graph(len(tasks), p=WORKFLOW_EDGE_PROB,
+                                     seed=self._instance_rng(), directed=directed)
+        lb = sorted(g)
+        return nx.relabel_nodes(g, {lb[i]: tasks[i].id for i in range(len(lb))})
+
+    def workflow_graph(self, tasks, published_directed):
+        """Dependency graph for one task set, nodes labelled by task id.
+
+        published: drawn now from the shared generator with the calling
+        policy's own direction, exactly as each policy drew it before.
+        paired: the graph generated for this set in generate_qtasks(), the same
+        for every policy; published_directed is ignored.
+        """
+        key = tuple(t.id for t in tasks)
+        if INSTANCES == "published":
+            g = self._draw_workflow(tasks, published_directed)
+        elif not key:
+            # step_network asks once more with an empty set at the end of an
+            # episode; nothing to draw.
+            g = nx.DiGraph() if WORKFLOW_GRAPH == "directed" else nx.Graph()
+        elif key in self._paired_workflows:
+            g = self._paired_workflows[key].copy()
+        else:
+            raise KeyError(f"no workflow graph generated for task set {key}: the "
+                           f"sets walked by step_network do not match the "
+                           f"chunking in generate_qtasks")
+        self.episode_workflows.append((key, g.is_directed(), tuple(sorted(g.edges()))))
+        return g
+
+    def instance_fingerprint(self):
+        """Hashes of this episode's instance. Call once the episode has run, so
+        that every workflow graph has been handed out. The substrate hash is
+        computed as before, so it matches node_hash in earlier records."""
+        def h(obj):
+            return hashlib.md5(repr(obj).encode()).hexdigest()[:8]
+        parts = {
+            "qpu_types": h(self.episode_qpu_types),
+            "substrate": hashlib.md5(
+                str(sorted(self.node_graph.edges())).encode()).hexdigest()[:8],
+            "arrivals": h([repr(a) for a in self.episode_arrivals]),
+            "workflows": h(self.episode_workflows),
+        }
+        parts["instance"] = h((parts["qpu_types"], parts["substrate"],
+                               parts["arrivals"], parts["workflows"]))
+        return parts
+
     def setup_quantum_resources(self, qnodes = None, qnode_names=None, edge_prob = 0.3):
         # Create a list of 10 IBM QNodes
         qnode_ids = range(self.n_qnodes if qnodes is None else qnodes)
@@ -187,9 +292,10 @@ class QSimPyEnv(gym.Env):
         #     "lagos",
         # ]
         if qnode_names is None:
-            qnode_names = self.rng.choice(list(IBMQNode.ibmq_systems.keys()), len(qnode_ids), replace=True);
+            qnode_names = self._instance_rng().choice(list(IBMQNode.ibmq_systems.keys()), len(qnode_ids), replace=True);
         else:
-            qnode_names = self.rng.choice(qnode_names, len(qnode_ids), replace=True);
+            qnode_names = self._instance_rng().choice(qnode_names, len(qnode_ids), replace=True);
+        self.episode_qpu_types = [str(n) for n in qnode_names]
         # print(qnode_names)
 
         #Ids are in order from 0-n
@@ -197,7 +303,7 @@ class QSimPyEnv(gym.Env):
             IBMQNode.create_ibmq_node(self.qsp_env, qid, qname)
             for qid, qname in zip(qnode_ids, qnode_names)
         ]
-        self.node_graph = nx.fast_gnp_random_graph(len(self.qnodes), p = edge_prob, seed = self.rng); 
+        self.node_graph = nx.fast_gnp_random_graph(len(self.qnodes), p = edge_prob, seed = self._instance_rng()); 
         # self.node_graph = nx.complete_graph(len(self.qnodes)); 
 
         # Create a Broker
@@ -218,7 +324,7 @@ class QSimPyEnv(gym.Env):
             f"{self.round:04d}" + f"{id:02d}" for id in range(n_qtasks)
         )
 
-        qtask_arrival = self.rng.uniform(
+        qtask_arrival = self._instance_rng().uniform(
             low=0.1 + self.round * 60, high=59.9 + self.round * 60, size=n_qtasks
         )
         # Set the arrival time of the first qtask to 0
@@ -247,6 +353,20 @@ class QSimPyEnv(gym.Env):
             )
             for tid, arrival_time, qdata in zip(qtask_ids, qtask_arrival, qtask_values)
         ]
+
+        self.episode_arrivals = [float(t.arrival_time) for t in self.qtasks]
+        self.episode_workflows = []
+        self._paired_workflows = {}
+        if INSTANCES == "paired" and self.policy == NETWORK_POLICY:
+            # One workflow graph per task set, in the order step_network walks
+            # them, drawn before any policy runs.
+            k = self.task_per_set
+            for i in range(0, len(self.qtasks), k):
+                chunk = self.qtasks[i:i + k]
+                self._paired_workflows[tuple(t.id for t in chunk)] = \
+                    self._draw_workflow(chunk, WORKFLOW_GRAPH == "directed")
+            # The next episode must be seeded afresh by begin_episode().
+            self.inst_rng = None
 
         # Set initial task to consider
         if self.policy == NETWORK_POLICY:

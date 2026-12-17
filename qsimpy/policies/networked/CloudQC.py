@@ -83,9 +83,7 @@ def policy_cloudqc(env, wt, skipped_list):
     attr = {q.id:q.generate_att_dict() for q in nodes}
     nx.set_node_attributes(node_graph, attr)
 
-    task_graph = nx.fast_gnp_random_graph(len(tasks), p = 0.3, seed = env.rng, directed=True); 
-    lb = sorted(task_graph);
-    task_graph = nx.relabel_nodes(task_graph, {lb[i]:tasks[i].id for i in range(len(lb))})
+    task_graph = env.workflow_graph(tasks, published_directed=True)
     attt = {t.id: t.generate_att_dict() for t in tasks};
     nx.set_node_attributes(task_graph, attt);
 

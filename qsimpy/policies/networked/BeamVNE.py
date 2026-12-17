@@ -22,10 +22,10 @@ Knobs (all settable from the environment, so a sweep needs no edit):
                    baselines' objective exactly. The term is divided by the
                    largest queue on the substrate, so it lies in [0, 1] and this
                    weight is directly comparable to the others.
-  DIRECTED      -- task-graph construction. 0 (default) matches SoftIso; 1
-                   matches CloudQC, GreedyDfs and Random. These consume the
-                   shared RNG at different rates, so this flag decides which
-                   policies this one is paired with episode-for-episode.
+  DIRECTED      -- workflow-graph direction under INSTANCES=published only.
+                   0 (default) matches SoftIso; 1 matches CloudQC, GreedyDfs
+                   and Random. Under INSTANCES=paired the environment supplies
+                   the graph and WORKFLOW_GRAPH sets its direction instead.
   NAT_PROBE     -- path to a CSV. When set, logs the baselines' availability
                    term for the selected mapping, once per allocation. See the
                    note below.
@@ -59,7 +59,6 @@ QUEUE_WEIGHT = float(os.environ.get("QUEUE_WEIGHT", 0.0))
 DIRECTED = os.environ.get("DIRECTED", "0") == "1"
 NAT_PROBE = os.environ.get("NAT_PROBE")
 
-EDGE_PROB = 0.3          # task-graph density, as in the baselines
 DEFAULT_WEIGHTS = (1 / 3, 1 / 3, 1 / 3)
 _probe_started = False
 
@@ -208,13 +207,9 @@ def policy_beam_vne(env, wt, skipped_list):
     node_graph = env.node_graph.copy()
     nx.set_node_attributes(node_graph, {q.id: q.generate_att_dict() for q in nodes})
 
-    # Identical construction to the baselines, so the RNG is consumed the same
-    # way and the workflow topologies are comparable across policies. See
-    # DIRECTED above for which policies that pairs this one with.
-    task_graph = nx.fast_gnp_random_graph(len(tasks), p=EDGE_PROB, seed=env.rng,
-                                          directed=DIRECTED)
-    lb = sorted(task_graph)
-    task_graph = nx.relabel_nodes(task_graph, {lb[i]: tasks[i].id for i in range(len(lb))})
+    # The environment supplies the workflow graph; see INSTANCES in
+    # gymenv_qsimpy.py. DIRECTED applies under INSTANCES=published only.
+    task_graph = env.workflow_graph(tasks, published_directed=DIRECTED)
     nx.set_node_attributes(task_graph, {t.id: t.generate_att_dict() for t in tasks})
 
     # Normaliser for the queue term: the largest queue on the substrate, so the
