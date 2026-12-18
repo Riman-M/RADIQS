@@ -34,7 +34,7 @@ MODELS = ["undirected", "directed"]
 SCENARIOS = [(10, 4, 0.3, 500),    # LP-LR
              (20, 4, 0.9, 500)]    # LP-MR
 
-EPISODES = 2
+EPISODES = 50
 
 BASELINES = "SoftIso,CloudQC,GreedyDfs,Random"
 
