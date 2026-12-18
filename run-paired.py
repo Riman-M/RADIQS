@@ -53,6 +53,11 @@ ROOT = Path(__file__).resolve().parent
 EVALUATOR = "evaluator_networked.py"
 CHECK = "check-pairing.py"
 RESULT_GLOBS = ("agg_*.jsonl", "rngcheck_*.csv", "sweep_manifest_*.csv")
+# Written once per cell, so moved after every job.
+CELL_GLOBS = ("agg_*.jsonl", "rngcheck_*.csv")
+# One manifest per tag, appended to by every job of a model, so moved once the
+# model's last job has finished.
+MANIFEST_GLOB = "sweep_manifest_*.csv"
 
 
 def jobs():
@@ -73,8 +78,8 @@ def move_all(src_files, dest):
         shutil.move(str(f), str(target))
 
 
-def root_results():
-    return [f for g in RESULT_GLOBS for f in ROOT.glob(g)]
+def root_results(globs=RESULT_GLOBS):
+    return [f for g in globs for f in ROOT.glob(g)]
 
 
 def main():
@@ -146,7 +151,7 @@ def main():
                     log.write(line)
                 proc.wait()
 
-            produced = root_results()
+            produced = root_results(CELL_GLOBS)
             move_all(produced, outdir)
             mins = (time.time() - t0) / 60
             print(f"--- {model}: {label}: exit {proc.returncode}, {mins:.1f} min, "
@@ -155,6 +160,8 @@ def main():
                 print(f"\nStopping: {label} under {model} exited "
                       f"{proc.returncode}. See {log_path}.", file=sys.stderr)
                 return 1
+
+        move_all(root_results((MANIFEST_GLOB,)), outdir)
 
         print(f"\n=== pairing check: {outdir} ===", flush=True)
         chk = subprocess.run([sys.executable, CHECK, str(outdir)], cwd=str(ROOT),
